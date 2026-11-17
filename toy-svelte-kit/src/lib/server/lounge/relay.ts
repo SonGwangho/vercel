@@ -42,16 +42,18 @@ export class LoungeRelay {
       // Session locks and LISTEN need a direct, session-bound connection rather than PgBouncer.
       url.hostname = url.hostname.replace(/-pooler(?=\.)/, "");
       const client = new Client({ connectionString: url.toString(), connectionTimeoutMillis: 8000, query_timeout: 8000, statement_timeout: 5000 });
+      this.client = client;
       client.neonConfig.webSocketConstructor = WebSocket;
       client.on("error", () => this.connectionLost());
       client.on("end", () => { if (!this.stopped) this.connectionLost(); });
       client.on("notification", (notification) => { if (notification.payload) this.receive(notification.payload); });
       await client.connect();
-      this.client = client;
+      if (this.stopped || this.client !== client) throw new LoungeError("실시간 연결을 다시 열어 주세요.", 503);
       await client.query("CREATE TABLE IF NOT EXISTS lounge_realtime_checkpoints (scope text NOT NULL, channel_id text NOT NULL, replica jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (scope, channel_id))");
       await client.query(`LISTEN ${this.channel}`);
       // Existing leaders publish their current memory state when a new instance arrives.
       await client.query("SELECT pg_notify($1, $2)", [this.channel, JSON.stringify({ hello: this.id })]);
+      if (this.stopped || this.client !== client) throw new LoungeError("실시간 연결을 다시 열어 주세요.", 503);
     })().catch((error) => { this.opening = null; this.connectionLost(); throw error; });
     return this.opening;
   }
@@ -264,11 +266,12 @@ export class LoungeRelay {
   }
 
   async close() {
-    await Promise.allSettled([...this.rewardWrites.values()]);
     this.stopped = true;
+    this.leaders.clear();
     if (this.flushTimer) clearTimeout(this.flushTimer);
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new LoungeError("연결이 닫혔어요.", 503)); }
     this.pending.clear(); const client = this.client; this.client = null;
     if (client) await client.end().catch(() => {});
+    await Promise.allSettled([...this.rewardWrites.values()]);
   }
 }

@@ -11,7 +11,14 @@ import { Browser, sleep } from "../../.agents/skills/design-taste-frontend/scrip
 
 const directory = resolve(".svelte-kit/lounge-browser");
 await mkdir(directory, { recursive: true });
-const metrics = { moves: 0, inFlight: 0, maxInFlight: 0, connections: 0 };
+const metrics = { moves: 0, inFlight: 0, maxInFlight: 0, connections: 0, refreshes: 0 };
+const scheduledRefreshes = [];
+const originalTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (callback, ms, ...args) => {
+  const timer = originalTimeout(callback, ms, ...args);
+  if (ms >= 240000 && ms <= 255000) scheduledRefreshes.push(() => { clearTimeout(timer); callback(...args); });
+  return timer;
+};
 globalThis.__loungeBrowserMetrics = metrics;
 await build({
   stdin: { contents: `export { attachLoungeSockets } from './src/lib/server/lounge/socket'; export { createLoungeTicket } from './src/lib/server/lounge/ticket';`, resolveDir: process.cwd() },
@@ -54,12 +61,22 @@ const server = createServer((request, response) => {
   proxy.on("error", () => { response.writeHead(502); response.end(); }); request.pipe(proxy);
 });
 const wss = attachLoungeSockets(server, { databaseUrl: "unused", secret, scope: "test" });
-wss.on("connection", () => { metrics.connections++; });
+wss.on("connection", (socket) => {
+  metrics.connections++;
+  socket.on("close", (_code, reason) => { if (reason.toString() === "refresh") metrics.refreshes++; });
+});
 let browser;
 const waitFor = async (page, expression, message, ms = 25000) => {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) { if (await page.eval(expression)) return; await sleep(100); }
   throw new Error(message);
+};
+const waitForConnection = async (page, previous) => {
+  const deadline = Date.now() + 25000;
+  while (metrics.connections <= previous && Date.now() < deadline) await sleep(100);
+  assert.ok(metrics.connections > previous, "Socket did not reconnect");
+  await waitFor(page, `!document.querySelector('.game-live-dot.offline') && !document.querySelector('.game-cover')`, "Client failed to resume");
+  assert.ok(await page.eval(`document.querySelector('.scene-name')?.textContent.includes('연결시험')`));
 };
 try {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -90,12 +107,16 @@ try {
   assert.ok(metrics.moves > 0 && metrics.moves < 15, `Move coalescing failed: ${metrics.moves}`);
   assert.equal(metrics.maxInFlight, 1);
 
+  for (let i = 0; i < 2; i++) {
+    const connections = metrics.connections;
+    scheduledRefreshes.at(-1)();
+    await waitForConnection(page, connections);
+  }
+  assert.equal(metrics.refreshes, 2);
+
   const connections = metrics.connections;
   for (const socket of wss.clients) socket.terminate();
-  await waitFor(page, `!document.querySelector('.game-live-dot.offline') && !document.querySelector('.game-cover')`, "Client failed to resume");
-  await sleep(1000);
-  assert.ok(metrics.connections > connections, "Socket did not reconnect");
-  assert.ok(await page.eval(`document.querySelector('.scene-name')?.textContent.includes('연결시험')`));
+  await waitForConnection(page, connections);
 
   await page.eval(`(() => { const canvas = document.querySelector('.lounge-webgl'); window.testContext = canvas.getContext('webgl2').getExtension('WEBGL_lose_context'); window.testContext.loseContext(); })()`);
   await waitFor(page, `document.querySelector('.game-cover')?.textContent.includes('복구')`, "Context loss was not surfaced");
@@ -106,10 +127,11 @@ try {
   assert.equal(await page.eval(`document.documentElement.scrollWidth <= innerWidth + 1`), true);
   await page.screenshot({ path: resolve(directory, "room-mobile-dark.jpg") });
   assert.deepEqual(page.consoleErrors, []);
-  await writeFile(resolve(directory, "result.json"), JSON.stringify({ ...metrics, consoleErrors: page.consoleErrors, scenarios: ["entrance at 1440/768/390", "join", "coalesced movement at 150ms latency", "socket termination and resume", "WebGL context loss and restoration", "mobile dark theme"] }, null, 2));
+  await writeFile(resolve(directory, "result.json"), JSON.stringify({ ...metrics, consoleErrors: page.consoleErrors, scenarios: ["entrance at 1440/768/390", "join", "coalesced movement at 150ms latency", "two scheduled handoffs and resume", "socket termination and resume", "WebGL context loss and restoration", "mobile dark theme"] }, null, 2));
   console.log(JSON.stringify({ status: "passed", ...metrics, screenshots: directory }));
 } finally {
   if (browser) await browser.close();
   for (const socket of wss.clients) socket.terminate();
   server.close(); preview.kill(); delete globalThis.__loungeBrowserMetrics;
+  globalThis.setTimeout = originalTimeout;
 }

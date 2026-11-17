@@ -43,6 +43,7 @@ export class LoungeSocket {
   }
   private receive(frame: LoungeSocketFrame) {
     this.receivedAt = Date.now();
+    if (frame.type === "refresh") { this.setStatus("reconnecting"); return; }
     if (frame.type === "pong") { for (const handler of this.handlers) handler.onClock(frame.serverNow, frame.sentAt); return; }
     if (frame.type === "snapshot") { this.accept(frame.snapshot); return; }
     if (frame.type === "patch") {
@@ -66,6 +67,8 @@ export class LoungeSocket {
   }
   private drop() {
     const socket = this.socket; this.socket = null;
+    const controller = this.connectAbort; this.connectAbort = null; this.opening = null;
+    controller?.abort();
     if (this.pingTimer) clearInterval(this.pingTimer); this.pingTimer = null;
     for (const pending of this.pending.values()) {
       pending.cleanup(); pending.reject(new LoungeClientError("연결이 끊겼어요. 다시 연결하고 있어요.", 503));
@@ -80,6 +83,7 @@ export class LoungeSocket {
   }
   private retrySoon() {
     if (!this.session || this.retry) return;
+    if (this.socket?.readyState === WebSocket.OPEN && this.status === "connected") return;
     this.setStatus("reconnecting");
     this.retry = setTimeout(() => {
       this.retry = null; void this.connect().catch(() => this.retrySoon());
@@ -137,6 +141,8 @@ export class LoungeSocket {
           else this.drop();
         };
       });
+      controller.signal.throwIfAborted();
+      if (this.socket !== socket) throw new LoungeClientError("실시간 연결을 다시 열고 있어요.", 503);
       if (this.session) await this.raw({ op: "resume", session: this.session });
       if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) throw new LoungeClientError("실시간 연결을 다시 열고 있어요.", 503);
       this.attempts = 0; this.receivedAt = Date.now(); this.setStatus("connected");

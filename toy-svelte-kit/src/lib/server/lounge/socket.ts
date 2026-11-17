@@ -12,6 +12,7 @@ import type { LoungeSocketServerOptions } from "../../types/LoungeServer";
 export function attachLoungeSockets(server: Server, options: LoungeSocketServerOptions) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 8192, perMessageDeflate: { threshold: 1024, serverNoContextTakeover: true, clientNoContextTakeover: true } });
   const members = new Set<LoungeSocketMember>();
+  const memberRelays = new WeakMap<LoungeSocketMember, LoungeRelay>();
   const last = new Map<string, LoungeSnapshot>();
   let relay: LoungeRelay | null = null;
   let tick: ReturnType<typeof setInterval> | null = null;
@@ -19,7 +20,8 @@ export function attachLoungeSockets(server: Server, options: LoungeSocketServerO
   const send = (socket: WebSocket, frame: LoungeSocketFrame) => {
     if (socket.readyState !== WebSocket.OPEN) return;
     if (socket.bufferedAmount > 262144) { socket.close(1013, "resync"); return; }
-    socket.send(JSON.stringify(frame));
+    try { socket.send(JSON.stringify(frame)); }
+    catch { socket.terminate(); }
   };
   function broadcast(room: MemoryLounge) {
     broadcastSnapshot(room.snapshot());
@@ -34,35 +36,81 @@ export function attachLoungeSockets(server: Server, options: LoungeSocketServerO
     }
   }
   function getRelay() {
-    if (!relay) relay = new LoungeRelay(options.databaseUrl, options.scope, broadcast, () => {
-      for (const member of members) member.socket.close(1012, "reconnect");
-    }, options.secret);
+    if (!relay) {
+      const next = new LoungeRelay(options.databaseUrl, options.scope, (room) => {
+        if (relay === next) broadcast(room);
+      }, () => retireRelay(next, "database"), options.secret);
+      relay = next;
+    }
     return relay;
+  }
+  function retireRelay(current: LoungeRelay, reason: string) {
+    if (relay !== current) return;
+    console.warn("Lounge realtime connection reset", { reason });
+    relay = null; last.clear();
+    for (const member of members) if (memberRelays.get(member) === current) member.socket.close(1012, "reconnect");
+    void current.close();
+  }
+  function track(member: LoungeSocketMember, operation: Promise<unknown>) {
+    member.inFlight.add(operation);
+    void operation.then(() => member.inFlight.delete(operation), () => {
+      member.inFlight.delete(operation);
+      console.warn("Lounge socket operation failed");
+      member.socket.close(1012, "reconnect");
+    });
+  }
+  async function refresh(member: LoungeSocketMember) {
+    if (member.draining || member.socket.readyState !== WebSocket.OPEN) return;
+    member.draining = true;
+    send(member.socket, { type: "refresh" });
+    const deadline = setTimeout(() => {
+      const current = memberRelays.get(member);
+      if (current) retireRelay(current, "handoff-timeout");
+      member.socket.terminate();
+    }, 20000);
+    try {
+      // Finish accepted actions and hand off the room while this invocation is still open.
+      await Promise.allSettled([...member.inFlight]);
+      const current = memberRelays.get(member);
+      const channelId = member.session?.channelId;
+      if (current && channelId && ![...members].some((other) => other !== member && !other.draining && other.socket.readyState === WebSocket.OPEN && memberRelays.get(other) === current && other.session?.channelId === channelId)) await current.release(channelId);
+    } catch {
+      console.warn("Lounge scheduled handoff failed");
+    } finally {
+      clearTimeout(deadline);
+      member.socket.close(1012, "refresh");
+    }
   }
   function start() {
     if (!tick) tick = setInterval(() => {
-      const active = new Set([...members].map((member) => member.session?.channelId).filter((id): id is string => Boolean(id)));
-      getRelay().tick();
-      for (const id of active) void getRelay().takeOver(id).catch(() => {});
+      const current = relay; if (!current) return;
+      const active = new Set([...members].filter((member) => !member.draining && member.socket.readyState === WebSocket.OPEN && memberRelays.get(member) === current).map((member) => member.session?.channelId).filter((id): id is string => Boolean(id)));
+      try { current.tick(); }
+      catch { retireRelay(current, "tick"); return; }
+      for (const id of active) void current.takeOver(id).catch(() => {});
     }, 100);
     if (!heartbeat) heartbeat = setInterval(() => {
       for (const member of members) {
+        if (member.draining || member.socket.readyState !== WebSocket.OPEN) continue;
         if (!member.alive) { member.socket.terminate(); continue; }
         member.alive = false; member.socket.ping();
-        if (member.session) void getRelay().run({ op: "touch", session: member.session, activity: false }).catch((error) => {
+        const current = memberRelays.get(member);
+        if (member.session && current) track(member, current.run({ op: "touch", session: member.session, activity: false }).catch((error) => {
           if (error instanceof LoungeError && error.status === 401) { send(member.socket, { type: "error", status: 401, message: "5분 동안 활동이 없어 캠핑장을 나왔어요." }); member.socket.close(4001, "expired"); }
-        });
+          else member.socket.close(1012, "heartbeat");
+        }));
       }
     }, 15000);
   }
 
   wss.on("connection", (socket) => {
-    const ageTimer = setTimeout(() => socket.close(1012, "refresh"), 240000 + Math.random() * 15000);
-    const member: LoungeSocketMember = { socket, session: null, joining: false, alive: true, count: 0, windowAt: Date.now(), ageTimer };
+    const ageTimer = setTimeout(() => void refresh(member), 240000 + Math.random() * 15000);
+    const forceTimer = setTimeout(() => socket.terminate(), 285000);
+    const member: LoungeSocketMember = { socket, session: null, joining: false, draining: false, inFlight: new Set(), alive: true, count: 0, windowAt: Date.now(), ageTimer };
     members.add(member); start();
     socket.on("error", () => {});
     socket.on("pong", () => { member.alive = true; });
-    socket.on("message", async (bytes, binary) => {
+    const handleMessage = async (bytes: import("ws").RawData, binary: boolean) => {
       let id: string | undefined;
       try {
         if (binary) throw new LoungeError("텍스트 명령만 보낼 수 있어요.", 400);
@@ -72,7 +120,9 @@ export function attachLoungeSockets(server: Server, options: LoungeSocketServerO
         if (Date.now() - member.windowAt > 1000) { member.count = 0; member.windowAt = Date.now(); }
         if (++member.count > 80) throw new LoungeError("잠깐 기다려 주세요.", 429);
         if (request.op === "ping") { send(socket, { type: "pong", sentAt: request.sentAt, serverNow: Date.now() }); return; }
-        const hub = getRelay(); await hub.ready();
+        if (member.draining) return;
+        const hub = getRelay(); memberRelays.set(member, hub); await hub.ready();
+        if (relay !== hub) throw new LoungeError("실시간 연결을 다시 열어 주세요.", 503);
         if (request.op === "channels") {
           const channels = loungeChannels.map((channel) => ({ ...channel, count: hub.rooms.get(channel.id)?.state.players.length ?? 0 }));
           send(socket, { type: "result", id, result: { channels } }); return;
@@ -117,16 +167,18 @@ export function attachLoungeSockets(server: Server, options: LoungeSocketServerO
       } catch (error) {
         send(socket, { type: "error", id, status: error instanceof LoungeError ? error.status : 503, message: error instanceof LoungeError ? error.message : "실시간 연결을 다시 확인하고 있어요." });
       }
-    });
+    };
+    socket.on("message", (bytes, binary) => track(member, handleMessage(bytes, binary)));
     socket.on("close", async () => {
-      clearTimeout(ageTimer); members.delete(member);
+      clearTimeout(ageTimer); clearTimeout(forceTimer); member.draining = true; members.delete(member);
+      await Promise.allSettled([...member.inFlight]);
       const channelId = member.session?.channelId;
-      const previous = relay;
-      if (previous && channelId && ![...members].some((current) => current.session?.channelId === channelId)) await previous.release(channelId).catch(() => {});
-      if (!members.size && relay === previous) {
+      const previous = memberRelays.get(member);
+      if (previous && channelId && ![...members].some((current) => memberRelays.get(current) === previous && current.session?.channelId === channelId)) await previous.release(channelId).catch(() => {});
+      if (!members.size) {
         if (tick) clearInterval(tick); if (heartbeat) clearInterval(heartbeat); tick = null; heartbeat = null;
-        relay = null; last.clear();
-        if (previous) void previous.close();
+        const current = relay; relay = null; last.clear();
+        if (current) void current.close();
       }
     });
   });

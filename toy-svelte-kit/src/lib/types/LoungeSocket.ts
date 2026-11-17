@@ -20,13 +20,14 @@ export type LoungeSocketOperation =
 export type LoungeSocketRequest = { id: string } & (LoungeSocketOperation | { op: "channels" } | { op: "ping"; sentAt: number });
 export type LoungeSocketResult = LoungeJoinResult | LoungeSnapshot | { channels: LoungeChannelSummary[] } | { applied: true; channelId: string; epoch?: string; revision: number };
 export type LoungeSocketFrame =
+  | { type: "refresh" }
   | { type: "result"; id: string; result: LoungeSocketResult }
   | { type: "error"; id?: string; status: number; message: string }
   | { type: "snapshot"; snapshot: LoungeSnapshot }
   | { type: "patch"; patch: LoungeSocketPatch }
   | { type: "ack"; id: string; serverNow: number }
   | { type: "pong"; sentAt: number; serverNow: number };
-export type LoungeSocketMember = { socket: WebSocket; session: LoungeSession | null; joining: boolean; alive: boolean; count: number; windowAt: number; ageTimer: ReturnType<typeof setTimeout> };
+export type LoungeSocketMember = { socket: WebSocket; session: LoungeSession | null; joining: boolean; draining: boolean; inFlight: Set<Promise<unknown>>; alive: boolean; count: number; windowAt: number; ageTimer: ReturnType<typeof setTimeout> };
 export type LoungeRelayEnvelope =
   | { kind: "request"; source: string; id: string; operation: LoungeSocketOperation }
   | { kind: "result"; target: string; id: string; result?: LoungeSocketResult; error?: { status: number; message: string } }

@@ -12,7 +12,7 @@ let database;
 class TestClient extends EventEmitter {
   neonConfig = {};
   constructor() { super(); this.db = database; this.db.clients.add(this); }
-  async connect() {}
+  async connect() { await this.db.holdConnect?.(); }
   async end() {
     this.db.clients.delete(this);
     for (const [key, owner] of this.db.locks) if (owner === this) this.db.locks.delete(key);
@@ -50,15 +50,15 @@ globalThis.__loungeTestClient = TestClient;
 const output = resolve(".svelte-kit/lounge-tests/bundle.mjs");
 await mkdir(resolve(".svelte-kit/lounge-tests"), { recursive: true });
 await build({
-  stdin: { contents: `export { MemoryLounge } from './src/lib/server/lounge/memory'; export { LoungeRelay } from './src/lib/server/lounge/relay'; export { LoungeSocket } from './src/lib/client/loungeSocket'; export { diffLounge, mergeLounge } from './src/lib/lounge/protocol';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { MemoryLounge } from './src/lib/server/lounge/memory'; export { LoungeRelay } from './src/lib/server/lounge/relay'; export { LoungeSocket } from './src/lib/client/loungeSocket'; export { attachLoungeSockets } from './src/lib/server/lounge/socket'; export { diffLounge, mergeLounge } from './src/lib/lounge/protocol';`, resolveDir: process.cwd() },
   outfile: output, bundle: true, platform: "node", format: "esm", packages: "external",
   alias: { $lib: resolve("src/lib") },
   plugins: [{ name: "test-database", setup(plugin) {
     plugin.onResolve({ filter: /^@neondatabase\/serverless$/ }, () => ({ path: "neon", namespace: "test" }));
-    plugin.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: "export const Client = globalThis.__loungeTestClient;" }));
+    plugin.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: "export const Client = globalThis.__loungeTestClient; export const neon = () => { throw new Error('Unexpected HTTP database write in transport test'); };" }));
   } }]
 });
-const { MemoryLounge, LoungeRelay, LoungeSocket, diffLounge, mergeLounge } = await import(pathToFileURL(output).href);
+const { MemoryLounge, LoungeRelay, LoungeSocket, attachLoungeSockets, diffLounge, mergeLounge } = await import(pathToFileURL(output).href);
 delete globalThis.__loungeTestClient;
 const input = (nickname = "테스터") => ({ channelId: "1", nickname, color: "#4778d8" });
 const token = "a".repeat(64);
@@ -106,9 +106,10 @@ test("idle maintenance skips room clones but still expires timed state", (t) => 
   const room = new MemoryLounge("1"); room.join(input());
   const mutation = t.mock.method(room, "mutate");
   room.tick();
-  for (let i = 0; i < 100; i += 1) { t.mock.timers.tick(100); room.tick(); }
+  t.mock.timers.tick(100);
+  for (let i = 0; i < 100; i += 1) room.tick();
   assert.equal(mutation.mock.callCount(), 1);
-  t.mock.timers.tick(35001); room.tick();
+  t.mock.timers.tick(45001); room.tick();
   assert.equal(room.state.players.length, 0);
 });
 
@@ -177,6 +178,97 @@ test("commands wait for an in-progress checkpoint and lock release", async (t) =
   assert.equal(result.messages.length, 1);
 });
 
+test("closing a relay during database connection does not leave a live client behind", async (t) => {
+  const relay = relays(t)();
+  let unblock;
+  database.holdConnect = () => new Promise((resolve) => { unblock = resolve; });
+  const opening = relay.ready(); await drain();
+  await relay.close(); unblock();
+  await assert.rejects(opening, { status: 503 });
+  assert.equal(database.clients.size, 0);
+});
+
+test("a stalled reward write cannot hold the database session open after relay shutdown", async (t) => {
+  const relay = relays(t)();
+  await relay.run({ op: "join", input: input(), token });
+  let finish;
+  relay.rewardWrites.set("1", new Promise((resolve) => { finish = resolve; }));
+  t.after(() => finish());
+  const closing = relay.close(); await drain();
+  assert.equal(database.clients.size, 0);
+  assert.equal(database.locks.size, 0);
+  finish(); await closing;
+});
+
+class ServerSocket extends EventEmitter {
+  readyState = 1; bufferedAmount = 0; frames = [];
+  send(data) { this.frames.push(JSON.parse(data)); }
+  ping() { this.emit("pong"); }
+  close(code, reason) { if (this.readyState === 3) return; this.readyState = 3; this.code = code; this.reason = reason; this.emit("close"); }
+  terminate() { this.close(1006); }
+  request(operation) { const id = crypto.randomUUID(); this.emit("message", Buffer.from(JSON.stringify({ ...operation, id })), false); return id; }
+}
+const until = async (condition) => {
+  for (let i = 0; i < 200 && !condition(); i++) await delay(5);
+  assert.ok(condition(), "Socket operation did not finish");
+};
+
+test("scheduled refresh drains commands and saves the room before closing its last socket", async (t) => {
+  relays(t);
+  const server = new EventEmitter();
+  const originalTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => originalTimeout(callback, ms >= 240000 && ms <= 255000 ? 30 : ms, ...args));
+  const wss = attachLoungeSockets(server, { databaseUrl: "postgresql://test:dummy@localhost/test", scope: "test-scope", secret: "test" });
+  const socket = new ServerSocket();
+  let finishCommand, finishCheckpoint;
+  const run = LoungeRelay.prototype.run;
+  t.mock.method(LoungeRelay.prototype, "run", async function (operation) {
+    if (operation.op === "command") await new Promise((resolve) => { finishCommand = resolve; });
+    return run.call(this, operation);
+  });
+  t.after(async () => { finishCommand?.(); finishCheckpoint?.(); database.holdCheckpoint = null; socket.terminate(); server.emit("close"); await drain(); });
+  wss.emit("connection", socket);
+  const joinId = socket.request({ op: "join", input: input(), token });
+  await until(() => socket.frames.some((frame) => frame.id === joinId));
+  const { session } = socket.frames.find((frame) => frame.id === joinId).result;
+  socket.request({ op: "command", command: { type: "chat", text: "연결을 이어가요", commandId: crypto.randomUUID() } });
+  await until(() => finishCommand);
+  database.holdCheckpoint = () => new Promise((resolve) => { finishCheckpoint = resolve; });
+  await delay(50);
+  assert.equal(socket.readyState, 1, "An executing command must finish before refresh closes the socket");
+  finishCommand(); await until(() => finishCheckpoint);
+  assert.equal(socket.readyState, 1, "The last invocation must stay open until its checkpoint is saved");
+  database.holdCheckpoint = null; finishCheckpoint();
+  await until(() => socket.readyState === 3);
+  assert.equal(socket.code, 1012); assert.equal(socket.reason, "refresh");
+  assert.equal(database.locks.size, 0);
+  const restored = new LoungeRelay("postgresql://test:dummy@localhost/test", "test-scope", () => {}, () => {});
+  t.after(() => restored.close());
+  const snapshot = await restored.run({ op: "resume", session });
+  assert.equal(snapshot.players.length, 1);
+  assert.equal(snapshot.messages.at(-1).text, "연결을 이어가요");
+});
+
+test("new connections get a fresh relay even while failed sockets are still closing", async (t) => {
+  relays(t);
+  const server = new EventEmitter();
+  const wss = attachLoungeSockets(server, { databaseUrl: "postgresql://test:dummy@localhost/test", scope: "test-scope", secret: "test" });
+  const first = new ServerSocket(), second = new ServerSocket();
+  t.mock.method(console, "warn", () => {});
+  t.after(async () => { ServerSocket.prototype.close.call(first, 1006); second.terminate(); server.emit("close"); await drain(); });
+  first.close = () => { first.readyState = 2; };
+  wss.emit("connection", first);
+  const firstId = first.request({ op: "channels" });
+  await until(() => first.frames.some((frame) => frame.id === firstId));
+  [...database.clients][0].emit("error", new Error("simulated connection reset"));
+  assert.equal(first.readyState, 2);
+  wss.emit("connection", second);
+  const secondId = second.request({ op: "channels" });
+  await until(() => second.frames.some((frame) => frame.id === secondId));
+  assert.equal(second.frames.find((frame) => frame.id === secondId).type, "result");
+  assert.equal(database.clients.size, 1);
+});
+
 function browser(t) {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
   const room = new MemoryLounge("1"); const sockets = []; let intercept;
@@ -208,6 +300,7 @@ function browser(t) {
     t.after(() => { if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key]; });
   }
   const client = new LoungeSocket();
+  t.after(() => client.expire("test cleanup"));
   return { client, room, sockets, intercept: (fn) => { intercept = fn; } };
 }
 
@@ -259,6 +352,68 @@ test("silent open sockets are detected and resumed", async (t) => {
   t.mock.timers.tick(1000); await drain();
   assert.equal(b.sockets.length, 2); assert.equal(statuses.at(-1), "connected");
   assert.ok(statuses.includes("reconnecting")); assert.equal((await b.client.resume(session)).players.length, 1);
+});
+
+test("waking during a stalled reconnect cancels the old attempt and resumes on a fresh socket", async (t) => {
+  const b = browser(t); const { session } = await b.client.join(input());
+  const fetchTicket = globalThis.fetch;
+  let blockedSignal, calls = 0;
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    if (++calls !== 1) return fetchTicket(url, init);
+    blockedSignal = init.signal;
+    return new Promise((_resolve, reject) => blockedSignal.addEventListener("abort", () => reject(blockedSignal.reason), { once: true }));
+  });
+  b.sockets[0].close(1006);
+  t.mock.timers.tick(30000); await drain();
+  assert.ok(blockedSignal);
+  b.client.wake(); await drain();
+  assert.equal(blockedSignal.aborted, true);
+  t.mock.timers.tick(1000); await drain();
+  assert.equal(b.sockets.length, 2);
+  assert.equal((await b.client.resume(session)).players.length, 1);
+});
+
+test("a late failure from an abandoned attempt cannot put a recovered client back into reconnecting", async (t) => {
+  const b = browser(t); const { session } = await b.client.join(input());
+  const statuses = [];
+  b.client.subscribe({ onState() {}, onClock() {}, onExpired() {}, onStatus: (status) => statuses.push(status) });
+  const fetchTicket = globalThis.fetch;
+  let failOldAttempt, calls = 0;
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    if (++calls !== 1) return fetchTicket(url, init);
+    return new Promise((_resolve, reject) => { failOldAttempt = reject; });
+  });
+  b.sockets[0].close(1006);
+  t.mock.timers.tick(30000); await drain();
+  b.client.wake();
+  t.mock.timers.tick(1000); await drain();
+  assert.equal(statuses.at(-1), "connected");
+  failOldAttempt(new Error("late ticket failure")); await drain();
+  assert.equal(statuses.at(-1), "connected");
+  const result = await b.client.command(session, { type: "move", x: 1100, y: 1200, commandId: crypto.randomUUID() });
+  assert.equal(result.players[0].id, session.playerId);
+});
+
+test("repeated planned refreshes pause actions and return to the same player and inventory", async (t) => {
+  const b = browser(t); const { session } = await b.client.join(input());
+  const statuses = [];
+  b.client.subscribe({ onState() {}, onClock() {}, onExpired() {}, onStatus: (status) => statuses.push(status) });
+  const player = b.room.state.players[0];
+  player.inventory.push({ id: "kept-food", kind: "rice", createdAt: Date.now() });
+  for (let i = 0; i < 3; i++) {
+    const socket = b.sockets.at(-1);
+    socket.frame({ type: "refresh" });
+    assert.equal(statuses.at(-1), "reconnecting");
+    await assert.rejects(b.client.command(session, { type: "move", x: 1100, y: 1200, commandId: crypto.randomUUID() }), { status: 503 });
+    socket.close(1012);
+    t.mock.timers.tick(1000); await drain();
+    assert.equal(statuses.at(-1), "connected");
+    const snapshot = await b.client.resume(session);
+    assert.equal(snapshot.players.length, 1);
+    assert.equal(snapshot.players[0].id, session.playerId);
+    assert.equal(snapshot.players[0].inventory[0].id, "kept-food");
+  }
+  assert.equal(b.sockets.length, 4);
 });
 
 test("a missing delta forces full resynchronization", async (t) => {
