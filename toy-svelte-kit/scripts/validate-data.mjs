@@ -18,6 +18,15 @@ function readJson(filePath) {
 	}
 }
 
+function isExternalUrl(value) {
+	try {
+		const url = new URL(value);
+		return url.protocol === "https:" || url.protocol === "http:";
+	} catch {
+		return false;
+	}
+}
+
 function isTreeMenu(value) {
 	return (
 		value &&
@@ -27,7 +36,7 @@ function isTreeMenu(value) {
 		typeof value.name === "string" &&
 		value.name.trim() &&
 		typeof value.path === "string" &&
-		value.path.startsWith("/") &&
+		(value.path.startsWith("/") || isExternalUrl(value.path)) &&
 		Number.isInteger(value.order) &&
 		(value.parent === undefined || typeof value.parent === "string") &&
 		(value.description === undefined || typeof value.description === "string")
@@ -68,7 +77,7 @@ function validateTreeMenuFile(filePath) {
 		ids.add(item.id);
 		paths.add(item.path);
 
-		if (!existsSync(routeFileForUrl(item.path))) {
+		if (!isExternalUrl(item.path) && !existsSync(routeFileForUrl(item.path))) {
 			errors.push(`${label}: route "${item.path}" does not have a +page.svelte`);
 		}
 	}
