@@ -116,14 +116,8 @@ function buildAdminMenus(url: URL): TreeMenu[] {
   const segments = url.pathname.split("/").filter(Boolean);
   const password = segments[1];
 
-  const fitnessAuthorsMenu: TreeMenu = {
-    id: "admin-fitness-authors",
-    name: "운동 일정 작성자",
-    path: "/admin/fitness-authors",
-    order: 40,
-  };
-  if (!password || password === "fitness-authors") {
-    return [fitnessAuthorsMenu];
+  if (!password) {
+    return [];
   }
 
   const basePath = `/admin/${password}`;
@@ -147,7 +141,12 @@ function buildAdminMenus(url: URL): TreeMenu[] {
       path: `${basePath}/ip-bans`,
       order: 30,
     },
-    fitnessAuthorsMenu,
+    {
+      id: "admin-fitness-authors",
+      name: "운동 일정 작성자",
+      path: `${basePath}/fitness-authors`,
+      order: 40,
+    },
   ];
 }
 
