@@ -1,8 +1,19 @@
 export type FitnessMemo = {
   id: string;
   author: string;
+  authorId?: string | null;
   body: string;
   revision: number;
+};
+
+export type FitnessAuthorOption = {
+  id: string;
+  nickname: string;
+};
+
+export type FitnessAuthor = FitnessAuthorOption & {
+  name: string;
+  telegramId: string;
 };
 
 export type FitnessRecord = {
@@ -15,6 +26,7 @@ export type FitnessRecord = {
 
 export type FitnessCalendarData = {
   records: FitnessRecord[];
+  authors: FitnessAuthorOption[];
 };
 
 export type FitnessRecordSaveRequest =
@@ -22,4 +34,8 @@ export type FitnessRecordSaveRequest =
   | { action: "addMemo" | "editMemo"; date: string; memo: FitnessMemo }
   | { action: "deleteMemo"; date: string; memo: Pick<FitnessMemo, "id" | "revision"> };
 
-export type FitnessRecordSaveResponse = FitnessCalendarData;
+export type FitnessRecordSaveResponse = Pick<FitnessCalendarData, "records">;
+
+export type FitnessSchedule = Pick<FitnessRecord, "date" | "isAvailable" | "isUnavailable"> & {
+  memos: Pick<FitnessMemo, "author" | "body">[];
+};

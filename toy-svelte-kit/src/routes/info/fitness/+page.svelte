@@ -5,6 +5,8 @@
   import type {
     DayOffItem,
     DayOffYearGroup,
+    FitnessAuthorOption,
+    FitnessCalendarData,
     FitnessMemo,
     FitnessRecord,
     FitnessRecordSaveRequest,
@@ -28,17 +30,20 @@
   };
 
   const WEEK_LABELS = ["일", "월", "화", "수", "목", "금", "토"];
+  const LEGACY_AUTHOR_OPTION = "legacy";
   const today = startOfDay(new Date());
 
   let visibleMonth = $state(new Date(today.getFullYear(), today.getMonth(), 1));
   let selectedDateKey = $state(toDateKey(today));
   let editableRecords = $state<FitnessRecord[]>([]);
+  let authors = $state<FitnessAuthorOption[]>([]);
   let recordsLoading = $state(true);
   let recordsError = $state("");
   let editorDateKey = $state<string | null>(null);
   let editorIsUnavailable = $state(false);
   let editorIsAvailable = $state(false);
   let draft = $state<FitnessMemo | null>(null);
+  let selectedAuthor = $state("");
   let deletingMemo = $state<FitnessMemo | null>(null);
   let loadSequence = 0;
   let editorError = $state("");
@@ -50,6 +55,7 @@
   const deviceMode = $derived(device === "mobile" || device === "pc" ? device : "auto");
   const recordMap = $derived(new Map(editableRecords.map((record) => [record.date, record])));
   const editorRecord = $derived(editorDateKey ? recordMap.get(editorDateKey) : undefined);
+  const originalMemo = $derived(editorRecord?.memos.find((memo) => memo.id === draft?.id));
   const availabilityChanged = $derived(
     editorIsAvailable !== (editorRecord?.isAvailable ?? false) ||
     editorIsUnavailable !== (editorRecord?.isUnavailable ?? false),
@@ -186,8 +192,11 @@
 
       if (!response.ok) throw new Error();
 
-      const data = (await response.json()) as FitnessRecordSaveResponse;
-      if (sequence === loadSequence) applyRecords(data.records);
+      const data = (await response.json()) as FitnessCalendarData;
+      if (sequence === loadSequence) {
+        authors = data.authors;
+        applyRecords(data.records);
+      }
     } catch {
       if (sequence === loadSequence) recordsError = "운동 기록을 불러오지 못했습니다.";
     } finally {
@@ -223,6 +232,7 @@
   async function openMemo(memo?: FitnessMemo) {
     if (editorSaving) return;
     draft = memo ? { ...memo } : { id: crypto.randomUUID(), author: "", body: "", revision: 0 };
+    selectedAuthor = memo?.authorId || (memo?.author ? LEGACY_AUTHOR_OPTION : "");
     editorError = "";
     await tick();
     memoTextarea?.focus();
@@ -318,7 +328,10 @@
 
   async function saveMemo() {
     if (!editorDateKey || !draft || !draft.body.trim()) return;
-    const memo = { ...draft };
+    const memo = {
+      ...draft,
+      authorId: selectedAuthor === LEGACY_AUTHOR_OPTION ? undefined : selectedAuthor || null,
+    };
     const saved = await persistChange({
       action: memo.revision === 0 ? "addMemo" : "editMemo", date: editorDateKey, memo,
     });
@@ -437,7 +450,7 @@
       </div>
 
       {#if deletingMemo}
-        <p class="delete-memo-preview">{deletingMemo.author ? `${deletingMemo.author} - ` : ""}{deletingMemo.body}</p>
+        <p class="delete-memo-preview">{deletingMemo.author || "모두"} - {deletingMemo.body}</p>
         {#if editorError}
           <p class="editor-error" role="alert">{editorError}</p>
         {/if}
@@ -449,10 +462,18 @@
         </div>
       {:else if draft}
         <form class="memo-form" onsubmit={(event) => { event.preventDefault(); void saveMemo(); }}>
-          <label class="editor-field">
-            <span>작성자 (선택)</span>
-            <input type="text" bind:value={draft.author} disabled={editorSaving} />
-          </label>
+          <div class="editor-field">
+            <label for="fitness-memo-author">작성자</label>
+            <select id="fitness-memo-author" bind:value={selectedAuthor} disabled={editorSaving}>
+              <option value="">모두</option>
+              {#if originalMemo?.author && !originalMemo.authorId}
+                <option value={LEGACY_AUTHOR_OPTION}>{originalMemo.author} (기존 작성자)</option>
+              {/if}
+              {#each authors as author (author.id)}
+                <option value={author.id}>{author.nickname}</option>
+              {/each}
+            </select>
+          </div>
           <label class="editor-field">
             <span>메모 내용</span>
             <textarea rows="7" required bind:this={memoTextarea} bind:value={draft.body} disabled={editorSaving}></textarea>
@@ -506,7 +527,7 @@
             {#each editorRecord.memos as memo (memo.id)}
               <li class="memo-item">
                 <button id={`fitness-memo-${memo.id}`} type="button" class="memo-row" disabled={editorSaving} onclick={() => void openMemo(memo)}>
-                  <span class="memo-text">{memo.author ? `${memo.author} - ` : ""}{memo.body}</span>
+                  <span class="memo-text">{memo.author || "모두"} - {memo.body}</span>
                 </button>
                 <button
                   id={`fitness-delete-memo-${memo.id}`}
@@ -970,13 +991,14 @@
   .availability-toggle.is-unavailable input { accent-color: var(--danger); }
 
   .editor-field { display: grid; gap: 8px; }
-  .editor-field span {
+  .editor-field span,
+  .editor-field > label {
     color: var(--muted);
     font-size: 0.875rem;
     font-weight: 600;
   }
 
-  .editor-field input,
+  .editor-field select,
   .editor-field textarea {
     width: 100%;
     padding: 12px 14px;
@@ -989,6 +1011,7 @@
     font-size: 1rem;
     line-height: 1.55;
   }
+  .editor-field select { min-height: 48px; }
   .editor-field textarea { min-height: 160px; resize: vertical; }
 
   .editor-error {
@@ -1026,7 +1049,7 @@
   .memo-add:focus-visible,
   .memo-row:focus-visible,
   .memo-delete:focus-visible,
-  .editor-field input:focus-visible,
+  .editor-field select:focus-visible,
   .action-button:focus-visible,
   .editor-field textarea:focus-visible {
     outline: 2px solid var(--focus-ring);
