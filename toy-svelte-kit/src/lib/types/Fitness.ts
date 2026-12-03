@@ -39,3 +39,9 @@ export type FitnessRecordSaveResponse = Pick<FitnessCalendarData, "records">;
 export type FitnessSchedule = Pick<FitnessRecord, "date" | "isAvailable" | "isUnavailable"> & {
   memos: Pick<FitnessMemo, "author" | "body">[];
 };
+
+export type FitnessWeeklySchedule = {
+  weekStart: string;
+  weekEnd: string;
+  schedules: (FitnessSchedule & { dayOfWeek: string })[];
+};

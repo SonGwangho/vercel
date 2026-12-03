@@ -1,10 +1,17 @@
+import { NeonDbError } from "@neondatabase/serverless";
 import { error } from "@sveltejs/kit";
 import { randomUUID } from "node:crypto";
-import type { FitnessAuthor, FitnessAuthorOption, FitnessRecord, FitnessRecordSaveRequest, FitnessSchedule } from "$lib";
+import type {
+	FitnessAuthor, FitnessAuthorOption, FitnessRecord, FitnessRecordSaveRequest, FitnessSchedule, FitnessWeeklySchedule
+} from "$lib";
 import { getNeonSql } from "$lib/server/neon";
 
 const legacyMemoId = "00000000-0000-0000-0000-000000000000";
 const everyoneAuthor = "모두";
+const seoulDateFormatter = new Intl.DateTimeFormat("en", {
+	timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"
+});
+const weekdayFormatter = new Intl.DateTimeFormat("ko-KR", { timeZone: "UTC", weekday: "long" });
 let fitnessTableReady: Promise<void> | null = null;
 
 async function prepareTables() {
@@ -89,7 +96,7 @@ export async function listFitnessAuthorOptions(): Promise<FitnessAuthorOption[]>
 	return await sql`SELECT id, nickname FROM fitness_authors ORDER BY nickname` as FitnessAuthorOption[];
 }
 
-export async function addFitnessAuthor(input: Omit<FitnessAuthor, "id">) {
+function validateFitnessAuthor(input: Omit<FitnessAuthor, "id">) {
 	const name = input.name.trim();
 	const nickname = input.nickname.trim();
 	const telegramId = normalizeFitnessTelegramId(input.telegramId);
@@ -97,7 +104,11 @@ export async function addFitnessAuthor(input: Omit<FitnessAuthor, "id">) {
 		error(400, "이름과 별명을 확인해 주세요. ‘모두’는 기본 작성자입니다.");
 	}
 	if (!telegramId) error(400, "텔레그램 사용자 ID를 숫자로 입력해 주세요.");
+	return { name, nickname, telegramId };
+}
 
+export async function addFitnessAuthor(input: Omit<FitnessAuthor, "id">) {
+	const { name, nickname, telegramId } = validateFitnessAuthor(input);
 	await ensureFitnessTable();
 	const sql = getNeonSql();
 	const inserted = await sql`
@@ -109,15 +120,35 @@ export async function addFitnessAuthor(input: Omit<FitnessAuthor, "id">) {
 	if (!inserted.length) error(409, "이미 등록된 별명 또는 텔레그램 ID입니다.");
 }
 
+export async function updateFitnessAuthor(id: string, input: Omit<FitnessAuthor, "id">) {
+	if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) error(400, "수정할 작성자를 선택해 주세요.");
+	const { name, nickname, telegramId } = validateFitnessAuthor(input);
+	await ensureFitnessTable();
+	const sql = getNeonSql();
+	try {
+		const updated = await sql`
+			UPDATE fitness_authors
+			SET name = ${name}, nickname = ${nickname}, telegram_id = ${telegramId}
+			WHERE id = ${id}
+			RETURNING id
+		`;
+		if (!updated.length) error(404, "작성자를 찾을 수 없습니다.");
+	} catch (cause) {
+		if (cause instanceof NeonDbError && cause.code === "23505") error(409, "이미 등록된 별명 또는 텔레그램 ID입니다.");
+		throw cause;
+	}
+}
+
 export async function listFitnessRecords(): Promise<FitnessRecord[]> {
 	await ensureFitnessTable();
 	const sql = getNeonSql();
 	const rows = await sql`
 		SELECT r.date::text AS date, r.is_available AS "isAvailable", r.is_unavailable AS "isUnavailable",
 			COALESCE(jsonb_agg(jsonb_build_object(
-				'id', m.id, 'author', m.author, 'authorId', m.author_id, 'body', m.body, 'revision', m.revision
+				'id', m.id, 'author', COALESCE(a.nickname, m.author), 'authorId', m.author_id, 'body', m.body, 'revision', m.revision
 			) ORDER BY m.entry_order) FILTER (WHERE m.id IS NOT NULL), '[]'::jsonb) AS memos
 		FROM fitness_records r LEFT JOIN fitness_memos m ON m.date = r.date
+		LEFT JOIN fitness_authors a ON a.id = m.author_id
 		GROUP BY r.date
 		ORDER BY r.date
 	` as Omit<FitnessRecord, "memo">[];
@@ -127,7 +158,9 @@ export async function listFitnessRecords(): Promise<FitnessRecord[]> {
 	}));
 }
 
-export async function listUpcomingFitnessSchedules(latest: boolean, telegramId?: string): Promise<FitnessSchedule[]> {
+async function queryFitnessSchedules(
+	latest: boolean, telegramId?: string, week?: Pick<FitnessWeeklySchedule, "weekStart" | "weekEnd">
+): Promise<FitnessSchedule[]> {
 	await ensureFitnessTable();
 	const sql = getNeonSql();
 	const authorFilter = telegramId === undefined
@@ -136,20 +169,45 @@ export async function listUpcomingFitnessSchedules(latest: boolean, telegramId?:
 	const scheduleFilter = telegramId === undefined
 		? sql`HAVING r.is_available OR r.is_unavailable OR COUNT(m.id) > 0`
 		: sql`HAVING COUNT(m.id) > 0`;
+	const dateFilter = week
+		? sql`r.date BETWEEN ${week.weekStart}::date AND ${week.weekEnd}::date`
+		: sql`r.date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Seoul')::date`;
 	const limit = latest ? sql`LIMIT 1` : sql``;
 	return await sql`
 		SELECT r.date::text AS date, r.is_available AS "isAvailable", r.is_unavailable AS "isUnavailable",
 			COALESCE(jsonb_agg(jsonb_build_object(
-				'author', COALESCE(NULLIF(m.author, ''), ${everyoneAuthor}::text), 'body', m.body
+				'author', COALESCE(a.nickname, NULLIF(m.author, ''), ${everyoneAuthor}::text), 'body', m.body
 			) ORDER BY m.entry_order) FILTER (WHERE m.id IS NOT NULL), '[]'::jsonb) AS memos
 		FROM fitness_records r
 		LEFT JOIN fitness_memos m ON m.date = r.date ${authorFilter}
-		WHERE r.date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Seoul')::date
+		LEFT JOIN fitness_authors a ON a.id = m.author_id
+		WHERE ${dateFilter}
 		GROUP BY r.date
 		${scheduleFilter}
 		ORDER BY r.date
 		${limit}
 	` as FitnessSchedule[];
+}
+
+export function listUpcomingFitnessSchedules(latest: boolean, telegramId?: string) {
+	return queryFitnessSchedules(latest, telegramId);
+}
+
+export async function listWeeklyFitnessSchedules(now = new Date()): Promise<FitnessWeeklySchedule> {
+	const { year, month, day } = Object.fromEntries(seoulDateFormatter.formatToParts(now).map(({ type, value }) => [type, value]));
+	const monday = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+	monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+	const sunday = new Date(monday);
+	sunday.setUTCDate(sunday.getUTCDate() + 6);
+	const week = { weekStart: monday.toISOString().slice(0, 10), weekEnd: sunday.toISOString().slice(0, 10) };
+	const schedules = await queryFitnessSchedules(false, undefined, week);
+	return {
+		...week,
+		schedules: schedules.map((schedule) => ({
+			...schedule,
+			dayOfWeek: weekdayFormatter.format(new Date(schedule.date))
+		}))
+	};
 }
 
 export async function saveFitnessChange(change: FitnessRecordSaveRequest) {
@@ -199,23 +257,28 @@ export async function saveFitnessChange(change: FitnessRecordSaveRequest) {
 					INSERT INTO fitness_memos (date, id, author, author_id, body)
 					VALUES (${change.date}, ${id}, ${author}, ${authorId ?? null}, ${body})
 					ON CONFLICT (date, id) DO UPDATE SET id = EXCLUDED.id
-					WHERE fitness_memos.author = EXCLUDED.author AND fitness_memos.body = EXCLUDED.body
+					WHERE fitness_memos.body = EXCLUDED.body
 						AND fitness_memos.author_id IS NOT DISTINCT FROM EXCLUDED.author_id
+						AND (EXCLUDED.author_id IS NOT NULL OR fitness_memos.author = EXCLUDED.author)
 					RETURNING id
 				`
 			]);
 			if (!inserted.length) error(409, "이미 저장된 메모입니다. 목록에서 다시 열어 주세요.");
 		} else {
+			// An older client can send either the stored author text or the profile's current nickname.
+			const matchesLegacyAuthor = sql`(m.author = ${author} OR EXISTS (
+				SELECT 1 FROM fitness_authors WHERE id = m.author_id AND nickname = ${author}
+			))`;
+			const matchesAuthor = authorId === undefined ? matchesLegacyAuthor : sql`
+				(m.author_id IS NOT DISTINCT FROM ${authorId}::uuid AND (m.author_id IS NOT NULL OR m.author = ${author}))
+			`;
 			const updated = await sql`
-				UPDATE fitness_memos SET author = ${author}, body = ${body},
-					author_id = CASE WHEN ${authorId === undefined}::boolean AND author = ${author}
-						THEN author_id ELSE ${authorId ?? null}::uuid END,
+				UPDATE fitness_memos m SET author = ${author}, body = ${body},
+					author_id = CASE WHEN ${authorId === undefined}::boolean AND ${matchesLegacyAuthor}
+						THEN m.author_id ELSE ${authorId ?? null}::uuid END,
 					revision = CASE WHEN revision = ${revision} THEN revision + 1 ELSE revision END
 				WHERE date = ${change.date} AND id = ${id}
-					AND (revision = ${revision} OR (
-						author = ${author} AND body = ${body}
-						AND (${authorId === undefined}::boolean OR author_id IS NOT DISTINCT FROM ${authorId ?? null}::uuid)
-					))
+					AND (revision = ${revision} OR (body = ${body} AND ${matchesAuthor}))
 				RETURNING id
 			`;
 			if (!updated.length) error(409, "메모가 변경되었습니다. 목록에서 다시 열어 주세요.");
